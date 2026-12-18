@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+zurnals.txt
+.slegs.d/
+palaist.sh
+*.json
+*.env
+.env*
