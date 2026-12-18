@@ -146,6 +146,14 @@ class ApiError(Exception):
     """API kļūda. Ziņojumā nekad nav tokena (tikai kods un servera 'error')."""
 
 
+class ApiUnavailable(ApiError):
+    """Lamela API nav sasniedzams: tīkla kļūda, taimauts vai HTTP 5xx pēc visiem atkārtojumiem.
+
+    Tikai šī kļūdu klase var būt "mīksta" (sk. decide_exit); 4xx, slikti dati un
+    konfigurācijas kļūdas paliek parastais ApiError.
+    """
+
+
 # ---------------------------------------------------------------- API
 
 class LamelaApi:
@@ -168,6 +176,7 @@ class LamelaApi:
             "User-Agent": "lamela-orders-sync/1.0",
         })
         last = ""
+        unavailable = False
         for attempt in range(len(RETRY_SLEEPS) + 1):
             self.requests += 1
             try:
@@ -185,16 +194,19 @@ class LamelaApi:
                 if e.code not in RETRY_CODES:
                     raise ApiError(f"API {e.code}: {msg}") from None
                 last = f"API {e.code}: {msg}"
+                unavailable = e.code >= 500
             except ApiError:
                 raise
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError,
                     ConnectionError, OSError) as e:
                 reason = getattr(e, "reason", e)
                 last = f"tīkla kļūda: {reason.__class__.__name__}: {str(reason)[:120]}"
+                unavailable = True
             if attempt < len(RETRY_SLEEPS):
                 print(f"{last} - atkārtoju pēc {RETRY_SLEEPS[attempt]} s", file=sys.stderr)
                 self._sleep(RETRY_SLEEPS[attempt])
-        raise ApiError(f"{last} (pēc {len(RETRY_SLEEPS) + 1} mēģinājumiem)")
+        exhausted = f"{last} (pēc {len(RETRY_SLEEPS) + 1} mēģinājumiem)"
+        raise (ApiUnavailable if unavailable else ApiError)(exhausted)
 
     def since(self, since_id=0):
         """Visi pasūtījumi ar id > since_id (augošā secībā, visas lapas)."""
@@ -926,6 +938,104 @@ def brief_error(e):
     return e.__class__.__name__
 
 
+# ---------------------------------------------------------------- kļūmju sērija
+
+# Viena Lamela API kļūme nav sarkans cikls; trešā pēc kārtas (~45 min) ir.
+# Sērija ir "ik 15 min cikls bez nevienas veiksmes", tāpēc 3 = ~45 min kā Workera sargam.
+FAIL_AFTER = 3
+MARKER = "lamela-api-down"  # anotācijas virsraksts, ko nākamie cikli nolasa atpakaļ
+GH_API = "https://api.github.com"
+
+
+def decide_exit(previous_streak, this_run):
+    """(izejas kods, jaunā sērija, ziņojums). this_run: 'ok' | 'api_fail' | 'other_error'.
+
+    previous_streak - cik API kļūmes pēc kārtas bija pirms šī cikla.
+    Sarkans (1) ir: jebkura cita kļūda uzreiz; API kļūme, ja tā ir FAIL_AFTER. vai vēlāka
+    (dīkstāve turpinās - paliek sarkans). Veiksme sēriju nonullē.
+    """
+    if this_run == "ok":
+        return 0, 0, ""
+    if this_run == "other_error":
+        return 1, 0, ""
+    if this_run != "api_fail":
+        raise ValueError(this_run)
+    streak = max(0, int(previous_streak)) + 1
+    if streak >= FAIL_AFTER:
+        return 1, streak, f"Lamela API nav pieejams {streak}. ciklu pēc kārtas"
+    return 0, streak, f"Lamela API nav pieejams ({streak}. reize pēc kārtas; sarkans no {FAIL_AFTER}.)"
+
+
+def _gh_get(url, token):
+    req = urllib.request.Request(url, headers={
+        "authorization": f"Bearer {token}",
+        "accept": "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "lamela-orders-sync",
+    })
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def read_api_fail_streak(env=os.environ, get=_gh_get):
+    """Cik pēdējie pabeigtie cikli (bez šī) pēc kārtas bija API kļūmes; 0..FAIL_AFTER-1.
+
+    Cikls ir API kļūme, ja tā darba anotācijās ir virsraksts MARKER (to raksta main()).
+    Atceltie cikli netiek skaitīti. Jebkura kļūda te ir izņēmums - izsaucējs izlemj.
+    """
+    token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
+    wf_ref, current = env.get("GITHUB_WORKFLOW_REF", ""), str(env.get("GITHUB_RUN_ID", ""))
+    if not (token and repo and wf_ref):
+        raise RuntimeError("nav GitHub vides - sēriju nevar nolasīt")
+    wf = wf_ref.split("@")[0].rsplit("/", 1)[-1]
+    base = f"{GH_API}/repos/{repo}/actions"
+    runs = get(f"{base}/workflows/{urllib.parse.quote(wf)}/runs?status=completed&per_page=10", token)
+    previous = [r for r in runs.get("workflow_runs", [])
+                if str(r["id"]) != current and r.get("conclusion") not in ("cancelled", "skipped")]
+    streak = 0
+    for r in previous[:FAIL_AFTER - 1]:
+        jobs = get(f"{base}/runs/{r['id']}/jobs?per_page=10", token).get("jobs", [])
+        marked = False
+        for j in jobs:
+            notes = get(f"{j['check_run_url']}/annotations?per_page=100", token)
+            marked = marked or any(_has_marker(a) for a in notes)
+        if not marked:
+            break
+        streak += 1
+    return streak
+
+
+def _has_marker(a):
+    """MARKER virsrakstā vai ziņā: ja GitHub virsrakstu nesaglabātu, ziņa to vēl nes."""
+    return MARKER in str(a.get("title") or "") or MARKER in str(a.get("message") or "")
+
+
+def _annotation(level, text):
+    """GitHub darbplūsmas komanda; MARKER virsrakstā un ziņā ļauj nākamajam ciklam to atrast."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::{level} title={MARKER}::[{MARKER}] {text}"
+
+
+def handle_api_unavailable(e, read_streak=None):
+    """Lamela API nav pieejams pēc atkārtojumiem: izejas kods pēc kļūmju sērijas."""
+    try:
+        previous = (read_streak or read_api_fail_streak)()
+    except Exception as err:
+        # Fail-safe: sēriju nevar nolasīt -> sarkans kā pirms šīs izmaiņas. Trokšņains, bet
+        # klusi miris sync ir sliktāks (sk. README / sargs).
+        print(_annotation("error", f"{e}. Sērijas nolasīšana neizdevās ({brief_error(err)}) - "
+                                   f"cikls sarkans drošības dēļ. Tabula netika mainīta."))
+        print(f"KĻŪDA (Lamela API): {e}. Tabula netika mainīta.", file=sys.stderr)
+        return 1
+    code, _streak, msg = decide_exit(previous, "api_fail")
+    if code:
+        print(_annotation("error", f"{msg}: {e}. Tabula netika mainīta."))
+        print(f"KĻŪDA (Lamela API): {e}. Tabula netika mainīta.", file=sys.stderr)
+    else:
+        print(_annotation("warning", f"{msg}: {e}. Tabula netika mainīta."))
+    return code
+
+
 def main():
     sheet_id = os.environ.get("SHEET_ID")
     if not sheet_id:
@@ -933,6 +1043,8 @@ def main():
         return 1
     try:
         run(os.environ.get("LAMELA_ORDERS_API_TOKEN", ""), sheet_id)
+    except ApiUnavailable as e:
+        return handle_api_unavailable(e)
     except ApiError as e:
         print(f"KĻŪDA (Lamela API): {e}. Tabula netika mainīta.", file=sys.stderr)
         return 1

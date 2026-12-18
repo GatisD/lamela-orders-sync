@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import unittest
+import unittest.mock
 import urllib.error
 from datetime import datetime, timezone
 
@@ -585,6 +586,172 @@ class SargsTests(unittest.TestCase):
         sent = []
         self.assertFalse(self.sargs.telegram("x", {}, lambda *a: sent.append(a)))
         self.assertEqual(sent, [])
+
+
+class StreakTests(unittest.TestCase):
+    """Viena Lamela API kļūme nav sarkans cikls; trešā pēc kārtas ir (#515)."""
+
+    def test_decide_exit_table(self):
+        d = sync.decide_exit
+        self.assertEqual(d(0, "api_fail")[:2], (0, 1))
+        self.assertEqual(d(1, "api_fail")[:2], (0, 2))
+        self.assertEqual(d(2, "api_fail")[:2], (1, 3))
+        self.assertEqual(d(3, "api_fail")[:2], (1, 4))  # dīkstāve turpinās - paliek sarkans
+        self.assertEqual(d(2, "ok"), (0, 0, ""))
+        self.assertEqual(d(0, "other_error")[:2], (1, 0))
+        self.assertEqual(d(2, "other_error")[:2], (1, 0))
+        with self.assertRaises(ValueError):
+            d(0, "weird")
+
+    def test_success_resets_streak(self):
+        _, streak, _ = sync.decide_exit(2, "ok")
+        self.assertEqual(sync.decide_exit(streak, "api_fail")[:2], (0, 1))
+
+    def _main(self, side_effect, reader):
+        import contextlib
+        out, err = io.StringIO(), io.StringIO()
+        env = {"SHEET_ID": "x", "LAMELA_ORDERS_API_TOKEN": TOKEN}
+        orig_run, orig_reader = sync.run, sync.read_api_fail_streak
+        calls = []
+
+        def fake_run(*a, **k):
+            calls.append("run")
+            if side_effect:
+                raise side_effect
+        sync.run = fake_run
+        sync.read_api_fail_streak = reader
+        try:
+            with unittest.mock.patch.dict(os.environ, env), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = sync.main()
+        finally:
+            sync.run, sync.read_api_fail_streak = orig_run, orig_reader
+        return code, out.getvalue(), err.getvalue()
+
+    def _unavailable(self):
+        return sync.ApiUnavailable("tīkla kļūda: TimeoutError (pēc 4 mēģinājumiem)")
+
+    def test_first_failure_is_green_with_warning(self):
+        code, out, _ = self._main(self._unavailable(), lambda: 0)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning title=lamela-api-down::", out)
+        self.assertNotIn("::error", out)
+
+    def test_second_failure_still_green(self):
+        self.assertEqual(self._main(self._unavailable(), lambda: 1)[0], 0)
+
+    def test_third_failure_is_red(self):
+        code, out, err = self._main(self._unavailable(), lambda: 2)
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=lamela-api-down::", out)
+        self.assertIn("KĻŪDA (Lamela API)", err)
+
+    def test_success_does_not_read_streak(self):
+        def boom():
+            raise AssertionError("nedrīkst lasīt sēriju veiksmē")
+        self.assertEqual(self._main(None, boom)[0], 0)
+
+    def test_non_api_errors_red_immediately_with_streak_zero(self):
+        for exc in (sync.ApiError("API 401: nederīgs"), sync.ApiError("API 403: x"),
+                    sync.ApiError("LAMELA_API_URL nav iestatīts"), ValueError("slikti dati"),
+                    RuntimeError("Sheets kļūda")):
+            code, out, _ = self._main(exc, lambda: 0)
+            self.assertEqual(code, 1, exc)
+            self.assertNotIn("lamela-api-down", out)
+
+    def test_missing_sheet_id_is_red(self):
+        with unittest.mock.patch.dict(os.environ, {"SHEET_ID": ""}):
+            with unittest.mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(sync.main(), 1)
+
+    def test_reader_failure_is_red_failsafe(self):
+        def broken():
+            raise OSError("github nav pieejams")
+        code, out, _ = self._main(self._unavailable(), broken)
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=lamela-api-down::", out)
+
+    def test_5xx_is_unavailable_4xx_is_not(self):
+        for codes, cls in (([500] * 4, sync.ApiUnavailable), ([503] * 4, sync.ApiUnavailable),
+                           ([401], sync.ApiError), ([403], sync.ApiError), ([404], sync.ApiError),
+                           ([429] * 4, sync.ApiError)):
+            api = sync.LamelaApi(TOKEN, url=URL, opener=FakeOpener(codes), sleep=lambda s: None)
+            with self.assertRaises(sync.ApiError) as cm:
+                api.since(0)
+            self.assertIs(type(cm.exception), cls, codes)
+
+    def test_network_timeout_is_unavailable(self):
+        class Timeout:
+            def __call__(self, req, timeout=None):
+                raise TimeoutError("timed out")
+        api = sync.LamelaApi(TOKEN, url=URL, opener=Timeout(), sleep=lambda s: None)
+        with self.assertRaises(sync.ApiUnavailable):
+            api.since(0)
+
+    def test_api_failure_does_not_write_sheet(self):
+        sh = FakeSheet()
+        with self.assertRaises(sync.ApiUnavailable):
+            sync.run(TOKEN, "x", url=URL, opener=FakeOpener([500] * 4), sleep=lambda s: None, sheet=sh)
+        self.assertEqual(sh.writes, [])
+
+    def test_annotation_escapes_newlines(self):
+        self.assertEqual(sync._annotation("warning", "a\nb%"), "::warning title=lamela-api-down::[lamela-api-down] a%0Ab%25")
+
+
+class StreakReaderTests(unittest.TestCase):
+    ENV = {"GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "100",
+           "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/sync.yml@refs/heads/main"}
+
+    def getter(self, marked, runs):
+        """marked: run id -> bool; runs: saraksts (jaunākais pirmais)."""
+        def get(url, token):
+            if "/workflows/sync.yml/runs?status=completed" in url:
+                return {"workflow_runs": runs}
+            if url.endswith("/jobs?per_page=10") or "/jobs?" in url:
+                rid = url.split("/runs/")[1].split("/")[0]
+                return {"jobs": [{"check_run_url": f"https://x/check-runs/{rid}"}]}
+            if "/annotations" in url:
+                rid = url.split("/check-runs/")[1].split("/")[0]
+                return [{"title": "lamela-api-down" if marked[int(rid)] else ""}]
+            raise AssertionError(url)
+        return get
+
+    def run_(self, marked, runs):
+        return sync.read_api_fail_streak(self.ENV, self.getter(marked, runs))
+
+    def test_counts_consecutive_marked_runs_excluding_current(self):
+        runs = [{"id": 100, "conclusion": "success"},  # pašreizējais - izlaiž
+                {"id": 99, "conclusion": "success"}, {"id": 98, "conclusion": "success"},
+                {"id": 97, "conclusion": "success"}]
+        self.assertEqual(self.run_({99: True, 98: True, 97: False}, runs), 2)
+        self.assertEqual(self.run_({99: True, 98: False, 97: True}, runs), 1)
+        self.assertEqual(self.run_({99: False, 98: True, 97: True}, runs), 0)
+
+    def test_cancelled_runs_are_skipped(self):
+        runs = [{"id": 99, "conclusion": "cancelled"}, {"id": 98, "conclusion": "success"},
+                {"id": 97, "conclusion": "failure"}]
+        self.assertEqual(self.run_({98: True, 97: True}, runs), 2)
+
+    def test_marker_in_message_counts_without_title(self):
+        runs = [{"id": 99, "conclusion": "success"}, {"id": 98, "conclusion": "failure"}]
+        notes = {99: [{"title": "", "message": "[lamela-api-down] Lamela API nav pieejams"}],
+                 98: [{"title": "", "message": "Process completed with exit code 1."}]}
+
+        def get(url, token):
+            if "/runs?status=completed" in url:
+                return {"workflow_runs": runs}
+            if "/jobs?" in url:
+                rid = url.split("/runs/")[1].split("/")[0]
+                return {"jobs": [{"check_run_url": f"https://x/check-runs/{rid}"}]}
+            return notes[int(url.split("/check-runs/")[1].split("/")[0])]
+        self.assertEqual(sync.read_api_fail_streak(self.ENV, get), 1)
+
+    def test_no_history_is_zero(self):
+        self.assertEqual(self.run_({}, []), 0)
+
+    def test_no_github_env_raises(self):
+        with self.assertRaises(RuntimeError):
+            sync.read_api_fail_streak({}, lambda *a: {})
 
 
 if __name__ == "__main__":

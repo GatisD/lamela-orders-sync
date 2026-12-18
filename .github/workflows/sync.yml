@@ -11,6 +11,7 @@ on:
 permissions:
   contents: read
   actions: read
+  checks: read  # iepriekšējo ciklu anotāciju nolasīšana (API kļūmju sērija)
 
 concurrency:
   group: lamela-sync
@@ -35,6 +36,7 @@ jobs:
           LAMELA_API_URL: ${{ secrets.LAMELA_API_URL }}
           GSA_JSON: ${{ secrets.GSA_JSON }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python sync.py
       - name: Sargs
         if: always()
