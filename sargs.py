@@ -115,7 +115,7 @@ def main():
         vecums = None
     svaigs = vecums is not None and vecums <= SLIEKSNIS_MIN
     apraksts = (f"pēdējais _sync pirms {vecums:.0f} min ({laiks})" if vecums is not None
-                else "_sync atjaunošanas atzīmes nav")
+                else "_sync atjaunināšanas atzīmes nav")
     print(("Sync dzīvs: " if svaigs else "Sync NAV svaigs: ") + apraksts + ".")
 
     tagad = datetime.now(timezone.utc)
